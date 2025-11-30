@@ -3,7 +3,7 @@
  * Handles Redis KV, Redis Vector, and Qdrant write/read operations
  * From PRD Section 1.6
  */
-import { getRedisClient, getSessionKey, getVectorKey } from "../db/redis";
+import { getRedisClient, getVectorIndex, getSessionKey, getVectorKey } from "../db/redis";
 import { getQdrantClient } from "../db/qdrant";
 import { RedisSessionData, RedisVectorPoint, QdrantMemoryPoint } from "../types/memory";
 import { logger } from "../utils/logger";
@@ -23,11 +23,10 @@ export async function storeShortTermMemory(
 ): Promise<void> {
   const startTime = Date.now();
   try {
-    const client = await getRedisClient();
+    const client = getRedisClient();
     const key = sessionId;
 
-    await client.json.set(key, "$", sessionData as unknown as Record<string, unknown>);
-    await client.expire(key, REDIS_TTL_SECONDS);
+    await client.set(key, JSON.stringify(sessionData), { ex: REDIS_TTL_SECONDS });
 
     const duration = Date.now() - startTime;
     logger.debug("Stored short-term memory", { sessionId, duration: `${duration}ms` });
@@ -52,11 +51,22 @@ export async function storeShortTermMemory(
 export async function storeShortTermVector(vectorData: RedisVectorPoint): Promise<void> {
   const startTime = Date.now();
   try {
-    const client = await getRedisClient();
-    const key = getVectorKey(vectorData.session_id);
+    const vectorIndex = getVectorIndex();
+    const id = getVectorKey(vectorData.session_id);
 
-    await client.json.set(key, "$", vectorData as unknown as Record<string, unknown>);
-    await client.expire(key, REDIS_TTL_SECONDS);
+    // Store vector with metadata in Upstash Vector
+    await vectorIndex.upsert({
+      id,
+      vector: vectorData.intent_vector, // Primary vector for search
+      metadata: {
+        session_id: vectorData.session_id,
+        pseudo_user_id: vectorData.pseudo_user_id,
+        channel: vectorData.channel,
+        frustration_vector: vectorData.frustration_vector,
+        product_vector: vectorData.product_vector,
+        timestamp: vectorData.timestamp,
+      },
+    });
 
     const duration = Date.now() - startTime;
     logger.debug("Stored short-term vector", { sessionId: vectorData.session_id, duration: `${duration}ms` });
@@ -128,16 +138,15 @@ export async function storeLongTermMemory(
  */
 export async function retrieveShortTermMemory(sessionId: string): Promise<RedisSessionData | null> {
   try {
-    const client = await getRedisClient();
+    const client = getRedisClient();
     const key = sessionId;
 
-    const data = await client.json.get(key, "$");
-    if (!data || (Array.isArray(data) && data.length === 0)) {
+    const data = await client.get(key);
+    if (!data) {
       return null;
     }
 
-    const sessionData = Array.isArray(data) ? data[0] : data;
-    return sessionData as RedisSessionData;
+    return JSON.parse(data as string) as RedisSessionData;
   } catch (error) {
     logger.error("Failed to retrieve short-term memory", error, { sessionId });
     return null; // Return null on error, don't throw
@@ -155,32 +164,38 @@ export async function retrieveRelevantVectors(
 ): Promise<RedisVectorPoint[]> {
   const startTime = Date.now();
   try {
-    const client = await getRedisClient();
+    const vectorIndex = getVectorIndex();
 
-    // Search using intent_vector field
-    const results = await client.ft.search("idx:redis_vectors", `*`, {
-      VECTOR: {
-        intent_vector: {
-          VECTOR: queryVector,
-          K: limit,
-        },
-      },
-      SORTBY: {
-        BY: "timestamp",
-        DIRECTION: "DESC",
-      },
-      LIMIT: {
-        from: 0,
-        size: limit,
-      },
+    // Search using Upstash Vector
+    const results = await vectorIndex.query({
+      vector: queryVector,
+      topK: limit,
+      includeMetadata: true,
     });
 
-    const vectors: RedisVectorPoint[] = [];
-    for (const doc of results.documents) {
-      if (doc.value) {
-        vectors.push(doc.value as unknown as RedisVectorPoint);
-      }
-    }
+    const vectors: RedisVectorPoint[] = results.map((result) => {
+      const metadata = result.metadata as {
+        session_id: string;
+        pseudo_user_id: string;
+        channel: string;
+        frustration_vector: number[];
+        product_vector: number[];
+        timestamp: number;
+      };
+
+      return {
+        session_id: metadata.session_id,
+        pseudo_user_id: metadata.pseudo_user_id,
+        channel: metadata.channel,
+        intent_vector: queryVector, // Use query vector as reference
+        frustration_vector: metadata.frustration_vector,
+        product_vector: metadata.product_vector,
+        timestamp: metadata.timestamp,
+      };
+    });
+
+    // Sort by timestamp descending
+    vectors.sort((a, b) => b.timestamp - a.timestamp);
 
     const duration = Date.now() - startTime;
     logger.debug("Retrieved relevant vectors", { count: vectors.length, duration: `${duration}ms` });

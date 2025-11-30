@@ -3,7 +3,7 @@
  * Health check endpoint for all services
  */
 import { NextResponse } from "next/server";
-import { getRedisClient } from "@/lib/db/redis";
+import { getRedisClient, getVectorIndex } from "@/lib/db/redis";
 import { getQdrantClient } from "@/lib/db/qdrant";
 import { getMongoDB } from "@/lib/db/mongodb";
 import { logger } from "@/lib/utils/logger";
@@ -14,7 +14,7 @@ export async function GET() {
 	// Check Redis
 	try {
 		const start = Date.now();
-		const client = await getRedisClient();
+		const client = getRedisClient();
 		await client.ping();
 		health.redis = {
 			status: "healthy",
@@ -25,6 +25,22 @@ export async function GET() {
 			status: "unhealthy",
 		};
 		logger.error("Redis health check failed", error);
+	}
+
+	// Check Vector Index
+	try {
+		const start = Date.now();
+		getVectorIndex(); // Initialize to check if it's available
+		// Upstash Vector doesn't have a ping, but we can check if it's initialized
+		health.vector = {
+			status: "healthy",
+			latency: Date.now() - start,
+		};
+	} catch (error) {
+		health.vector = {
+			status: "unhealthy",
+		};
+		logger.error("Vector index health check failed", error);
 	}
 
 	// Check Qdrant

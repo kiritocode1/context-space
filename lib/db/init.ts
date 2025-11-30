@@ -3,7 +3,7 @@
  * Call this on application startup to ensure all databases are ready
  */
 import { initializeQdrant } from "./qdrant";
-import { getRedisClient } from "./redis";
+import { getRedisClient, getVectorIndex } from "./redis";
 import { getMongoDB } from "./mongodb";
 import { logger } from "../utils/logger";
 
@@ -14,9 +14,13 @@ export async function initializeDatabases(): Promise<void> {
 	try {
 		logger.info("Initializing databases...");
 
-		// Initialize Redis
-		await getRedisClient();
-		logger.info("Redis initialized");
+		// Initialize Upstash Redis
+		getRedisClient();
+		logger.info("Upstash Redis initialized");
+
+		// Initialize Upstash Vector
+		getVectorIndex();
+		logger.info("Upstash Vector initialized");
 
 		// Initialize Qdrant
 		await initializeQdrant();

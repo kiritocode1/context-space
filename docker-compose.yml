@@ -1,18 +1,8 @@
 version: "3.8"
 
 services:
-  redis:
-    image: redis/redis-stack-server:latest
-    ports:
-      - "6379:6379"
-    volumes:
-      - redis_data:/data
-    command: redis-stack-server --loadmodule /opt/redis-stack/lib/redisearch.so --loadmodule /opt/redis-stack/lib/redisgraph.so --loadmodule /opt/redis-stack/lib/redistimeseries.so --loadmodule /opt/redis-stack/lib/rejson.so
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 5s
-      retries: 5
+  # Redis is now handled by Upstash (serverless)
+  # No local Redis needed - use Upstash Redis REST API
 
   qdrant:
     image: qdrant/qdrant:latest
@@ -42,6 +32,5 @@ services:
       retries: 5
 
 volumes:
-  redis_data:
   qdrant_data:
   mongodb_data:

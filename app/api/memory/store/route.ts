@@ -9,8 +9,11 @@ import {
   storeShortTermMemory,
   storeShortTermVector,
   storeLongTermMemory,
+  retrieveShortTermMemory,
+  retrieveRelevantVectors,
+  retrieveLongTermMemory,
 } from "@/lib/services/memory-storage";
-import { linkIdentity } from "@/lib/services/identity-linker";
+import { linkIdentity, linkIdentityToMap } from "@/lib/services/identity-linker";
 import { RedisSessionData, RedisVectorPoint, QdrantMemoryPoint } from "@/lib/types/memory";
 import { logger } from "@/lib/utils/logger";
 import { ValidationError } from "@/lib/utils/errors";
@@ -53,21 +56,50 @@ export async function POST(request: NextRequest) {
 
     const sessionId = generateSessionId(envelope.channel, envelope.channel_user_id);
 
-    // Generate embeddings
+    // Step 1: Session Envelope Builder - Done above
+    // Step 2: Embedding Generator
     const embeddings = await generateMultiVectorEmbeddings(
       envelope.message.text,
       envelope.message.summary
     );
 
-    // Link identity (Phase 2 will implement proper matching)
-    const pseudoUserId = await linkIdentity(embeddings, envelope.metadata);
+    // Step 3: Short-term Redis Search - Query existing Redis KV + Vector
+    const existingShortTerm = await retrieveShortTermMemory(sessionId);
+    const queryVector = embeddings.intent_vector;
+    const existingVectors = await retrieveRelevantVectors(queryVector, 10);
+
+    // Step 4: Long-term Qdrant Search - Query existing long-term memories
+    const existingLongTerm = await retrieveLongTermMemory(queryVector, 10);
+
+    // Step 5: Probabilistic Identity Linking - Match to existing pseudo_user_id or create new
+    // Use existing memory to help with identity linking
+    const currentMessages = existingShortTerm?.messages || [envelope.message];
+    const historicalMessages = existingLongTerm.flatMap((mem) => {
+      // Extract messages from summaries (simplified - in production, store actual messages)
+      return [{ text: mem.summary }];
+    });
+
+    const pseudoUserId = await linkIdentity(
+      embeddings,
+      envelope.metadata,
+      [...existingVectors, ...existingLongTerm],
+      [envelope.message],
+      historicalMessages,
+      envelope.metadata // Use same metadata for comparison
+    );
+
+    // Link identity to MongoDB identity map
+    const matchConfidence = existingVectors.length > 0 || existingLongTerm.length > 0 ? 0.85 : 1.0;
+    await linkIdentityToMap(pseudoUserId, envelope.channel, validated.channel_user_id, matchConfidence);
 
     // Calculate frustration level (simple heuristic for now)
     const frustrationLevel = calculateFrustrationLevel(envelope.message.text, embeddings.frustration_vector);
 
-    // Store in Redis KV
+    // Step 6: Store memory in Redis + Qdrant
+    // Merge with existing messages if session exists
+    const existingMessages = existingShortTerm?.messages || [];
     const sessionData: RedisSessionData = {
-      messages: [envelope.message],
+      messages: [...existingMessages, envelope.message],
       intent_vector: embeddings.intent_vector,
       frustration_level: frustrationLevel,
     };
