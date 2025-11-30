@@ -1,0 +1,165 @@
+/**
+ * POST /api/memory/store
+ * Store memory endpoint
+ */
+import { NextRequest, NextResponse } from "next/server";
+import { buildSessionEnvelope, generateSessionId } from "@/lib/services/session-envelope";
+import { generateMultiVectorEmbeddings } from "@/lib/services/embeddings";
+import {
+  storeShortTermMemory,
+  storeShortTermVector,
+  storeLongTermMemory,
+} from "@/lib/services/memory-storage";
+import { linkIdentity } from "@/lib/services/identity-linker";
+import { RedisSessionData, RedisVectorPoint, QdrantMemoryPoint } from "@/lib/types/memory";
+import { logger } from "@/lib/utils/logger";
+import { ValidationError } from "@/lib/utils/errors";
+import { z } from "zod";
+
+const storeRequestSchema = z.object({
+  channel: z.enum(["web", "whatsapp", "x", "email", "phone"]),
+  channel_user_id: z.string().min(1),
+  message: z.object({
+    role: z.enum(["user", "assistant", "system"]),
+    text: z.string().min(1),
+    summary: z.string().optional(),
+  }),
+  metadata: z
+    .object({
+      ip: z.string().optional(),
+      geo: z.string().optional(),
+      lang: z.string().optional(),
+      user_agent: z.string().optional(),
+    })
+    .optional(),
+});
+
+export async function POST(request: NextRequest) {
+  try {
+    const body = await request.json();
+    const validated = storeRequestSchema.parse(body);
+
+    // Build session envelope
+    const envelope = buildSessionEnvelope(
+      validated.channel,
+      validated.channel_user_id,
+      {
+        role: validated.message.role,
+        text: validated.message.text,
+        summary: validated.message.summary || validated.message.text.substring(0, 100),
+      },
+      validated.metadata
+    );
+
+    const sessionId = generateSessionId(envelope.channel, envelope.channel_user_id);
+
+    // Generate embeddings
+    const embeddings = await generateMultiVectorEmbeddings(
+      envelope.message.text,
+      envelope.message.summary
+    );
+
+    // Link identity (Phase 2 will implement proper matching)
+    const pseudoUserId = await linkIdentity(embeddings, envelope.metadata);
+
+    // Calculate frustration level (simple heuristic for now)
+    const frustrationLevel = calculateFrustrationLevel(envelope.message.text, embeddings.frustration_vector);
+
+    // Store in Redis KV
+    const sessionData: RedisSessionData = {
+      messages: [envelope.message],
+      intent_vector: embeddings.intent_vector,
+      frustration_level: frustrationLevel,
+    };
+    await storeShortTermMemory(sessionId, sessionData);
+
+    // Store in Redis Vector
+    const vectorData: RedisVectorPoint = {
+      session_id: sessionId,
+      pseudo_user_id: pseudoUserId,
+      channel: envelope.channel,
+      intent_vector: embeddings.intent_vector,
+      frustration_vector: embeddings.frustration_vector,
+      product_vector: embeddings.product_vector,
+      timestamp: envelope.message.ts,
+    };
+    await storeShortTermVector(vectorData);
+
+    // Store in Qdrant (long-term)
+    const memoryPoint: Omit<QdrantMemoryPoint, "pseudo_user_id"> = {
+      summary: envelope.message.summary,
+      intent_vector: embeddings.intent_vector,
+      tone_vector: embeddings.frustration_vector,
+      product_vector: embeddings.product_vector,
+      entities: extractEntities(envelope.message.text),
+      last_seen: envelope.message.ts,
+    };
+    await storeLongTermMemory(pseudoUserId, memoryPoint);
+
+    return NextResponse.json(
+      {
+        success: true,
+        session_id: sessionId,
+        pseudo_user_id: pseudoUserId,
+        stored_at: envelope.message.ts,
+      },
+      { status: 200 }
+    );
+  } catch (error: unknown) {
+    logger.error("Failed to store memory", error);
+
+    if (error instanceof ValidationError || error instanceof z.ZodError) {
+      return NextResponse.json(
+        { success: false, error: "Invalid request data", details: error instanceof Error ? error.message : String(error) },
+        { status: 400 }
+      );
+    }
+
+    return NextResponse.json(
+      { success: false, error: "Internal server error" },
+      { status: 500 }
+    );
+  }
+}
+
+/**
+ * Simple frustration level calculation
+ * Can be enhanced with ML model
+ */
+function calculateFrustrationLevel(text: string, frustrationVector: number[]): number {
+  const frustrationKeywords = ["frustrated", "angry", "upset", "disappointed", "terrible", "awful", "horrible"];
+  const lowerText = text.toLowerCase();
+  const hasKeywords = frustrationKeywords.some((keyword) => lowerText.includes(keyword));
+
+  // Use vector magnitude as base, adjust with keywords
+  const vectorMagnitude = Math.sqrt(frustrationVector.reduce((sum, val) => sum + val * val, 0)) / frustrationVector.length;
+  const keywordBoost = hasKeywords ? 0.3 : 0;
+
+  return Math.min(1.0, vectorMagnitude + keywordBoost);
+}
+
+/**
+ * Simple entity extraction
+ * Can be enhanced with NLP
+ */
+function extractEntities(text: string): string[] {
+  const entities: string[] = [];
+
+  // Extract order IDs (e.g., "AB123", "ORDER-456")
+  const orderPattern = /\b([A-Z]{2,}\d+|[A-Z]+-\d+)\b/g;
+  const orderMatches = text.match(orderPattern);
+  if (orderMatches) {
+    entities.push(...orderMatches);
+  }
+
+  // Extract common product terms
+  const productTerms = ["delivery", "refund", "return", "shipment", "package"];
+  productTerms.forEach((term) => {
+    if (text.toLowerCase().includes(term)) {
+      entities.push(term);
+    }
+  });
+
+  return [...new Set(entities)]; // Remove duplicates
+}
+
