@@ -14,6 +14,10 @@ import {
   retrieveLongTermMemory,
 } from "@/lib/services/memory-storage";
 import { linkIdentity, linkIdentityToMap } from "@/lib/services/identity-linker";
+import { calculateUrgency } from "@/lib/services/urgency-predictor";
+import { extractProblem } from "@/lib/services/problem-extractor";
+import { shouldEscalate, createEscalationTicket } from "@/lib/services/escalation";
+import { recommendActions, executeAction } from "@/lib/services/action-recommender";
 import { RedisSessionData, RedisVectorPoint, QdrantMemoryPoint } from "@/lib/types/memory";
 import { logger } from "@/lib/utils/logger";
 import { ValidationError } from "@/lib/utils/errors";
@@ -92,6 +96,27 @@ export async function POST(request: NextRequest) {
     const matchConfidence = existingVectors.length > 0 || existingLongTerm.length > 0 ? 0.85 : 1.0;
     await linkIdentityToMap(pseudoUserId, envelope.channel, validated.channel_user_id, matchConfidence);
 
+    // Phase 2.5: Intelligence Layer
+    // Calculate urgency
+    const urgency = calculateUrgency(envelope.message, embeddings, existingShortTerm, existingLongTerm);
+
+    // Extract problem if present
+    const problem = extractProblem(envelope.message, existingShortTerm, existingLongTerm, urgency, envelope.channel);
+
+    // Check if escalation is needed
+    if (problem && shouldEscalate(problem)) {
+      const conversationContext = existingShortTerm?.messages.map((m) => m.text).join(" ") || envelope.message.text;
+      await createEscalationTicket(problem, pseudoUserId, envelope.channel, conversationContext);
+      logger.info("Problem escalated", { problem_id: problem.id, urgency: urgency.level });
+    }
+
+    // Recommend actions
+    let recommendedActions: Awaited<ReturnType<typeof recommendActions>> = [];
+    if (problem) {
+      recommendedActions = recommendActions(problem, urgency);
+      logger.debug("Recommended actions", { count: recommendedActions.length, problem_id: problem.id });
+    }
+
     // Calculate frustration level (simple heuristic for now)
     const frustrationLevel = calculateFrustrationLevel(envelope.message.text, embeddings.frustration_vector);
 
@@ -134,6 +159,23 @@ export async function POST(request: NextRequest) {
         session_id: sessionId,
         pseudo_user_id: pseudoUserId,
         stored_at: envelope.message.ts,
+        urgency: urgency.level,
+        problem: problem
+          ? {
+              id: problem.id,
+              summary: problem.summary,
+              category: problem.category,
+              criticality: problem.criticality,
+              can_agent_solve: problem.can_agent_solve,
+            }
+          : null,
+        escalated: problem && shouldEscalate(problem),
+        recommended_actions: recommendedActions.map((action) => ({
+          type: action.type,
+          description: action.description,
+          priority: action.priority,
+          can_auto_execute: action.can_auto_execute,
+        })),
       },
       { status: 200 }
     );
